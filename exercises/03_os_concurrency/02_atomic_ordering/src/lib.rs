@@ -38,9 +38,8 @@ impl FlagChannel {
     /// - What Ordering should be used for writing data?
     /// - What Ordering should be used for writing ready? (ensuring data writes are visible to consumer)
     pub fn produce(&self, value: u32) {
-        // TODO: Store data (choose appropriate Ordering)
-        // TODO: Set ready = true (choose appropriate Ordering so data writes complete before this)
-        todo!()
+        self.data.store(value, Ordering::Relaxed);
+        self.ready.store(true, Ordering::Release);
     }
 
     /// Consumer: spin-wait for ready flag, then read data.
@@ -49,9 +48,10 @@ impl FlagChannel {
     /// - What Ordering should be used for reading ready? (ensuring it sees data writes from produce)
     /// - What Ordering should be used for reading data?
     pub fn consume(&self) -> u32 {
-        // TODO: Spin-wait for ready to become true (choose appropriate Ordering)
-        // TODO: Read data (choose appropriate Ordering)
-        todo!()
+        while !self.ready.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        self.data.load(Ordering::Relaxed)
     }
 
     /// Reset channel state
@@ -64,6 +64,7 @@ impl FlagChannel {
 /// A simple once-initializer using SeqCst.
 /// Guarantees `init` is executed only once, and all threads see the initialized value.
 pub struct OnceCell {
+    initializing: AtomicBool,
     initialized: AtomicBool,
     value: AtomicU32,
 }
@@ -72,6 +73,7 @@ impl OnceCell {
     pub const fn new() -> Self {
         Self {
             initialized: AtomicBool::new(false),
+            initializing: AtomicBool::new(false),
             value: AtomicU32::new(0),
         }
     }
@@ -81,15 +83,26 @@ impl OnceCell {
     ///
     /// Hint: use `compare_exchange` to ensure only one thread succeeds.
     pub fn init(&self, val: u32) -> bool {
-        // TODO: Use compare_exchange to ensure initialization only once
         // Store value on success
-        todo!()
+        if self
+            .initializing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        self.value.store(val, Ordering::SeqCst);
+        self.initialized.store(true, Ordering::SeqCst);
+        true
     }
 
     /// Get value. Returns Some if initialized, otherwise None.
     pub fn get(&self) -> Option<u32> {
-        // TODO: Check initialized flag, then read value
-        todo!()
+        if self.initialized.load(Ordering::SeqCst) {
+            Some(self.value.load(Ordering::SeqCst))
+        } else {
+            None
+        }
     }
 }
 
@@ -157,5 +170,30 @@ mod tests {
         // Exactly one thread initializes successfully
         assert_eq!(results.iter().filter(|&&r| r).count(), 1);
         assert!(cell.get().is_some());
+    }
+
+    #[test]
+    fn test_initialized_value_is_published_to_readers() {
+        for _ in 0..64 {
+            let cell = OnceCell::new();
+            std::thread::scope(|scope| {
+                let producer = scope.spawn(|| assert!(cell.init(42)));
+                let readers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| loop {
+                            if let Some(value) = cell.get() {
+                                assert_eq!(value, 42);
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        })
+                    })
+                    .collect();
+                producer.join().unwrap();
+                for reader in readers {
+                    reader.join().unwrap();
+                }
+            });
+        }
     }
 }

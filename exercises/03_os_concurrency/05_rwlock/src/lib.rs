@@ -40,6 +40,7 @@ const WRITER_WAITING: u32 = 1 << 31;
 /// Writer-priority read-write lock. Implemented from scratch; does not use `std::sync::RwLock`.
 pub struct RwLock<T> {
     state: AtomicU32,
+    waiting_writers: AtomicU32,
     data: UnsafeCell<T>,
 }
 
@@ -50,6 +51,7 @@ impl<T> RwLock<T> {
     pub const fn new(data: T) -> Self {
         Self {
             state: AtomicU32::new(0),
+            waiting_writers: AtomicU32::new(0),
             data: UnsafeCell::new(data),
         }
     }
@@ -62,8 +64,30 @@ impl<T> RwLock<T> {
     /// 3. If reader count (state & READER_MASK) is already READER_MASK, spin and continue.
     /// 4. Try compare_exchange(s, s + 1, AcqRel, Acquire); on success return RwLockReadGuard { lock: self }.
     pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        // TODO
-        todo!()
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            if state & (WRITER_HOLDING | WRITER_WAITING) != 0
+                || self.waiting_writers.load(Ordering::SeqCst) != 0
+                || state & READER_MASK == READER_MASK
+            {
+                core::hint::spin_loop();
+                continue;
+            }
+            if self
+                .state
+                .compare_exchange(state, state + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // Recheck after admission to give queued writers priority.
+                if self.waiting_writers.load(Ordering::SeqCst) == 0 {
+                    return RwLockReadGuard {
+                        lock: self,
+                        _borrow: std::marker::PhantomData,
+                    };
+                }
+                self.state.fetch_sub(1, Ordering::Release);
+            }
+        }
     }
 
     /// Acquire the write lock. Blocks until no readers and no other writer.
@@ -74,62 +98,81 @@ impl<T> RwLock<T> {
     /// 3. Try compare_exchange(WRITER_WAITING, WRITER_HOLDING, ...) to take the lock; or compare_exchange(0, WRITER_HOLDING, ...) if a writer just released.
     /// 4. On success return RwLockWriteGuard { lock: self }.
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        // TODO
-        todo!()
+        self.waiting_writers.fetch_add(1, Ordering::SeqCst);
+        self.state.fetch_or(WRITER_WAITING, Ordering::Release);
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            if state & (READER_MASK | WRITER_HOLDING) == 0
+                && self
+                    .state
+                    .compare_exchange(
+                        state,
+                        WRITER_HOLDING | WRITER_WAITING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                self.waiting_writers.fetch_sub(1, Ordering::SeqCst);
+                return RwLockWriteGuard {
+                    lock: self,
+                    _borrow: std::marker::PhantomData,
+                };
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 
 /// Guard for a read lock; releases the read lock on drop.
 pub struct RwLockReadGuard<'a, T> {
     lock: &'a RwLock<T>,
+    _borrow: std::marker::PhantomData<&'a T>,
 }
 
-// TODO: Implement Deref for RwLockReadGuard
 // Return shared reference to data: unsafe { &*self.lock.data.get() }
 impl<T> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        todo!()
+        unsafe { &*self.lock.data.get() }
     }
 }
 
-// TODO: Implement Drop for RwLockReadGuard
 // Decrement reader count: self.lock.state.fetch_sub(1, Ordering::Release)
 impl<T> Drop for RwLockReadGuard<'_, T> {
     fn drop(&mut self) {
-        todo!()
+        self.lock.state.fetch_sub(1, Ordering::Release);
     }
 }
 
 /// Guard for a write lock; releases the write lock on drop.
 pub struct RwLockWriteGuard<'a, T> {
     lock: &'a RwLock<T>,
+    _borrow: std::marker::PhantomData<&'a mut T>,
 }
 
-// TODO: Implement Deref for RwLockWriteGuard
 // Return shared reference: unsafe { &*self.lock.data.get() }
 impl<T> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        todo!()
+        unsafe { &*self.lock.data.get() }
     }
 }
 
-// TODO: Implement DerefMut for RwLockWriteGuard
 // Return mutable reference: unsafe { &mut *self.lock.data.get() }
 impl<T> DerefMut for RwLockWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        todo!()
+        unsafe { &mut *self.lock.data.get() }
     }
 }
 
-// TODO: Implement Drop for RwLockWriteGuard
 // Clear writer bits so lock is free: self.lock.state.fetch_and(!(WRITER_HOLDING | WRITER_WAITING), Ordering::Release)
 impl<T> Drop for RwLockWriteGuard<'_, T> {
     fn drop(&mut self) {
-        todo!()
+        // Readers also check waiting_writers, preserving priority across handoff.
+        self.lock.state.store(0, Ordering::Release);
     }
 }
 
@@ -207,5 +250,29 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(*lock.read(), 1000);
+    }
+
+    #[test]
+    fn test_all_queued_writers_precede_new_readers() {
+        let lock = RwLock::new(0u32);
+        let held = lock.write();
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        *lock.write() += 1;
+                    })
+                })
+                .collect();
+            while lock.waiting_writers.load(Ordering::SeqCst) != 2 {
+                std::thread::yield_now();
+            }
+            let reader = scope.spawn(|| assert_eq!(*lock.read(), 2));
+            drop(held);
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            reader.join().unwrap();
+        });
     }
 }
