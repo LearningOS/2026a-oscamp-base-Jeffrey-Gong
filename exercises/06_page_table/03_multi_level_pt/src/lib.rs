@@ -94,6 +94,22 @@ impl Sv39PageTable {
         ppn
     }
 
+    // Create intermediate tables; a leaf cannot also serve as a table pointer.
+    fn ensure_child(&mut self, parent: u64, index: usize) -> u64 {
+        let pte = self.nodes[&parent].entries[index];
+        if pte & PTE_V != 0 {
+            assert_eq!(
+                pte & (PTE_R | PTE_W | PTE_X),
+                0,
+                "mapping overlaps an existing large page"
+            );
+            return (pte >> PPN_SHIFT) & ((1u64 << 44) - 1);
+        }
+        let child = self.alloc_node();
+        self.nodes.get_mut(&parent).unwrap().entries[index] = (child << PPN_SHIFT) | PTE_V;
+        child
+    }
+
     /// 从 39 位虚拟地址中提取第 `level` 级的 VPN。
     ///
     /// - level=2: 取 bits [38:30]
@@ -102,8 +118,8 @@ impl Sv39PageTable {
     ///
     /// 提示：右移 (12 + level * 9) 位，然后与 0x1FF 做掩码。
     pub fn extract_vpn(va: u64, level: usize) -> usize {
-        // TODO: 从虚拟地址中提取指定级别的 VPN 索引
-        todo!()
+        assert!(level < 3, "SV39 has three levels");
+        ((va >> (12 + level * 9)) & 0x1ff) as usize
     }
 
     /// 建立从虚拟页到物理页的映射（4KB 页）。
@@ -113,13 +129,17 @@ impl Sv39PageTable {
     /// - `pa`: 物理地址（会自动对齐到页边界）
     /// - `flags`: 标志位（如 PTE_V | PTE_R | PTE_W）
     pub fn map_page(&mut self, va: u64, pa: u64, flags: u64) {
-        // TODO: 实现三级页表的映射
         //
         // 提示：你需要从根页表开始，逐级向下遍历页表层级（level 2 → level 1 → level 0）。
         // 对于中间层级（level 2 和 level 1），如果对应 VPN 的页表项（PTE）无效（PTE_V == 0），
         // 则需要分配一个新的页表节点（使用 alloc_node），并将新节点的 PPN 写入当前 PTE（仅设置 PTE_V 标志）。
         // 最后在 level 0 的 PTE 中写入目标物理页号（pa >> 12）和 flags。
-        todo!()
+        let mut node = self.root_ppn;
+        for level in (1..=2).rev() {
+            node = self.ensure_child(node, Self::extract_vpn(va, level));
+        }
+        self.nodes.get_mut(&node).unwrap().entries[Self::extract_vpn(va, 0)] =
+            ((pa >> 12) << PPN_SHIFT) | (flags & 0x3ff);
     }
 
     /// 遍历三级页表，将虚拟地址翻译为物理地址。
@@ -133,7 +153,6 @@ impl Sv39PageTable {
     ///    d. 否则用 PTE 中的 PPN 进入下一级页表
     /// 3. level 0 的 PTE 必须是叶节点
     pub fn translate(&self, va: u64) -> TranslateResult {
-        // TODO: 实现三级页表遍历
         //
         // 提示：你需要从根页表开始，按 level 2 → level 1 → level 0 的顺序逐级遍历。
         // 每一级都需要通过 VPN[level] 索引当前页表节点的条目（PTE）。
@@ -141,7 +160,27 @@ impl Sv39PageTable {
         // 如果 PTE 是叶节点（即 R、W、X 标志位中有至少一个被置位），则可以直接使用该 PTE 中的物理页号（PPN）计算最终的物理地址。
         // 否则，该 PTE 指向下一级页表节点，继续遍历下一级。
         // 遍历到 level 0 时，PTE 必须是叶节点。
-        todo!()
+        let mut node = self.root_ppn;
+        for level in (0..=2).rev() {
+            let Some(table) = self.nodes.get(&node) else {
+                return TranslateResult::PageFault;
+            };
+            let pte = table.entries[Self::extract_vpn(va, level)];
+            if pte & PTE_V == 0 || (pte & PTE_W != 0 && pte & PTE_R == 0) {
+                return TranslateResult::PageFault;
+            }
+            let ppn = (pte >> PPN_SHIFT) & ((1u64 << 44) - 1);
+            if pte & (PTE_R | PTE_W | PTE_X) != 0 {
+                let offset_mask = (1u64 << (12 + level * 9)) - 1;
+                let base = ppn << 12;
+                if base & offset_mask != 0 {
+                    return TranslateResult::PageFault;
+                }
+                return TranslateResult::Ok(base | (va & offset_mask));
+            }
+            node = ppn;
+        }
+        TranslateResult::PageFault
     }
 
     /// 建立大页映射（2MB superpage，在 level 1 设叶子 PTE）。
@@ -154,13 +193,14 @@ impl Sv39PageTable {
         assert_eq!(va % mega_size, 0, "va must be 2MB-aligned");
         assert_eq!(pa % mega_size, 0, "pa must be 2MB-aligned");
 
-        // TODO: 实现大页映射
         //
         // 提示：大页映射与普通页映射类似，但只需要遍历到 level 1。
         // 你需要在 level 2 找到或创建中间页表节点，然后在 level 1 写入叶子 PTE。
         // 注意大页的物理页号计算方式与普通页相同（pa >> 12），
         // 但翻译时 offset 包含虚拟地址的低 21 位（VPN[0] 部分 + 12 位页内偏移）。
-        todo!()
+        let node = self.ensure_child(self.root_ppn, Self::extract_vpn(va, 2));
+        self.nodes.get_mut(&node).unwrap().entries[Self::extract_vpn(va, 1)] =
+            ((pa >> 12) << PPN_SHIFT) | (flags & 0x3ff);
     }
 }
 
@@ -275,5 +315,15 @@ mod tests {
 
         assert_eq!(pt.translate(0x100), TranslateResult::Ok(0x80000100));
         assert_eq!(pt.translate(0x40000000), TranslateResult::Ok(0x90001000));
+    }
+
+    #[test]
+    fn test_superpage_last_byte_and_unmapped_neighbor() {
+        let mut pt = Sv39PageTable::new();
+        pt.map_superpage(0x200000, 0x80200000, PTE_V | PTE_R);
+        assert_eq!(pt.translate(0x3fffff), TranslateResult::Ok(0x803fffff));
+        assert_eq!(pt.translate(0x400000), TranslateResult::PageFault);
+        pt.map_page(0x400000, 0x90000000, PTE_V | PTE_W);
+        assert_eq!(pt.translate(0x400000), TranslateResult::PageFault);
     }
 }
